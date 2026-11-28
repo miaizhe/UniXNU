@@ -71,7 +71,12 @@ def version_env(modules, ctx=None):
             env['UNIXNU_ROOT_SYSTEMOS_UUID'] = root['systemos_volume_uuid']
         if root.get('app_volume_uuid'):
             env['UNIXNU_ROOT_APP_UUID'] = root['app_volume_uuid']
+        # The prelink's --fileset-reference kernel is built beside the native one (build-xnu-4k-baseline.sh).
+        extra = ctx.board.get('kernel', {}).get('prelink', {}).get('extra_args', [])
+        if '--fileset-reference' in extra[:-1]:
+            env['UNIXNU_FILESET_REFERENCE'] = extra[extra.index('--fileset-reference') + 1]
         env['UNIXNU_IPSW_BUILD'] = ctx.board.get('ipsw', {}).get('build', '')
+        env['UNIXNU_BOARD_KIT'] = ctx.board.get('board', {}).get('kit', ctx.name)
         env['UNIXNU_XNU_ARCH'] = load_toml(ctx.profile_roots['arch'] / 'profile.toml').get('arch', {}).get('name', 'arm64')
     return env
 
@@ -406,5 +411,17 @@ def prelink(ctx, adreno_abi=None):
                 if not success:
                     log(f'kernel: prelink failed; diagnostic record {destination}')
         os.replace(candidate, output)
+    # The fileset emitter moves the native __TEXT_EXEC; archive builders that bind native code to original addresses
+    # (build-gop-legacy-display-27.py, build-adreno740-accelerator.py) take that move off through native-slide.
+    layout = json.loads(output.with_suffix('.json').read_text()).get('statistics', {}).get('segment_layout', {})
+    text = layout.get('__TEXT_EXEC')
+    if text:
+        slide_file = ctx.tree / 'build/native-legacy-display/native-slide'
+        moved = f"{(int(text['new'], 16) - int(text['old'], 16)) & ((1 << 64) - 1):#x}"
+        used = slide_file.read_text().strip() if slide_file.is_file() else None
+        slide_file.parent.mkdir(parents=True, exist_ok=True)
+        slide_file.write_text(moved + '\n')
+        if used != moved:
+            log(f'kernel: native slide {moved} (was {used}); rebuild the kernel once more so original bindings use it')
     log(f'kernel: {output} sha256 {sha256_file(output)}')
     return output

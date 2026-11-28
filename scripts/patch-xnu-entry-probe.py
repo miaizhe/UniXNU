@@ -31,6 +31,7 @@ not match. Offsets are specific to the kernel built by build-xnu-4k-baseline.sh.
 """
 import argparse
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -179,7 +180,8 @@ def assemble_c(source, va, workdir, symbols):
 
     The linker may start .text a little after VA (it keeps the ELF headers in front), so the
     load address is read back from the ELF and is what the caller must write the bytes to."""
-    clang = tool('clang')
+    # Homebrew LLVM first on macOS: Apple clang's panic screen exceeds the cave.
+    clang = next((c for c in ('/opt/homebrew/opt/llvm/bin/clang', shutil.which('clang')) if c and Path(c).is_file()), tool('clang'))
     lld = tool('ld.lld')
     objcopy = tool('llvm-objcopy')
     nm = tool('llvm-nm')
@@ -348,7 +350,7 @@ def branch(from_va, to_va):
 def assemble(source, va, symbols, workdir):
     asm, obj, elf, binary = (workdir / name for name in ('cave.S', 'cave.o', 'cave.elf', 'cave.bin'))
     asm.write_text(source)
-    clang = tool('clang')
+    clang = next((c for c in ('/opt/homebrew/opt/llvm/bin/clang', shutil.which('clang')) if c and Path(c).is_file()), tool('clang'))
     lld = tool('ld.lld')
     objcopy = tool('llvm-objcopy')
     subprocess.run([clang, '--target=aarch64-none-elf', '-c', asm, '-o', obj], check=True)
@@ -441,6 +443,7 @@ _start:
         sites.append((AFTER_MMU_VA, 3, {'target': AFTER_MMU_VA + 4}))
         description = f'stage 3 reset {args.reset_delay} s after the MMU is on'
 
+    code_end = 0
     with tempfile.TemporaryDirectory() as tmp:
         for site, stage, symbols in sites:
             source = RESET_BEFORE if (stage == 4 and args.reset_before) else SOURCES[stage].format(ticks=TIMEBASE * args.reset_delay)
@@ -448,11 +451,12 @@ _start:
             if len(code) > CAVE_SIZE:
                 raise SystemExit(f'Stage {stage} code is too large')
             data[file_offset(CAVES[stage]):file_offset(CAVES[stage]) + len(code)] = code
+            code_end = max(code_end, CAVES[stage] + len(code))
     for site, stage, _ in sites:
         struct.pack_into('<I', data, file_offset(site), branch(site, CAVES[stage]))
     if args.panic_screen:
         # Right after the last probe cave in use, so the padding is shared as tightly as possible.
-        PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
+        PANIC_CAVE = (code_end + 15) & ~15
         if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_CAVE_END)]):
             raise SystemExit('panic() or the panic screen padding is not as expected')
         with tempfile.TemporaryDirectory() as tmp:

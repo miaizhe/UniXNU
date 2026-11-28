@@ -93,7 +93,7 @@ def main():
                     print('mkdir', d.relative_to(mount))
         finally:
             subprocess.run(['hdiutil', 'detach', device], check=True)
-        if raw.read_bytes()[32:36] != b'NXSB':
+        if raw.open('rb').read(36)[32:36] != b'NXSB':
             sys.exit('The edited image is no APFS container any more')
         metadata = packed_ramdisk.pack(raw, output)
     report = dict(base_sha256=packed_ramdisk.inspect(base)[0]['sha256'], output=metadata,

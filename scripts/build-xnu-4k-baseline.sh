@@ -832,17 +832,41 @@ if not stamp.exists() or stamp.read_text() != identity:
     stamp.write_text(identity)
 PY
 EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"
-make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iphoneos}" ARCH_CONFIGS=ARM64 \
-  MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
-  ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG="$XNU_ARCH_STRING" LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \
-  ARM64_LINK_ADDR=0xfffffff007004000 ARM64_PLKSEG_ADDR=0xfffffff004004000 \
-  DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=$IOS_VERSION $XNU_TARGET_DEFINE" \
-  DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,$IOS_VERSION" \
-  RC_DARWIN_KERNEL_VERSION="$XNU_DARWIN" RC_ProjectSourceVersion="$XNU_VERSION" \
-  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \
-  CFLAGS_EXTRA="$EXTRA_CFLAGS" "${EXTRA_MAKE_ARGS[@]}" ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"} \
-  OBJROOT="$ROOT/build/xnu/ios-obj" SYMROOT="$ROOT/build/xnu/ios-sym" DSTROOT="$ROOT/build/xnu/ios-dst"
+# xnu_make CONFIG LTO OBJDIR [board]: the 4 KiB kernel of this tree in one configuration; "board" adds the board's
+# compile flags and external archives, while the RELEASE+LTO reference build leaves both out.
+xnu_make() {
+  make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iphoneos}" ARCH_CONFIGS=ARM64 \
+    MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS="$1" \
+    ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG="$XNU_ARCH_STRING" LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \
+    ARM64_LINK_ADDR=0xfffffff007004000 ARM64_PLKSEG_ADDR=0xfffffff004004000 \
+    DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=$IOS_VERSION $XNU_TARGET_DEFINE" \
+    DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,$IOS_VERSION" ${REFERENCE_MAKE_ARGS[@]+"${REFERENCE_MAKE_ARGS[@]}"} \
+    RC_DARWIN_KERNEL_VERSION="$XNU_DARWIN" RC_ProjectSourceVersion="$XNU_VERSION" \
+    BUILD_LTO="$2" BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \
+    ${4:+CFLAGS_EXTRA="$EXTRA_CFLAGS" "${EXTRA_MAKE_ARGS[@]}"} ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"} \
+    OBJROOT="$ROOT/build/xnu/$3-obj" SYMROOT="$ROOT/build/xnu/$3-sym" DSTROOT="$ROOT/build/xnu/$3-dst"
+}
+xnu_make DEVELOPMENT 0 ios board
 if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$CRYPTO_BOOTSTRAP_MODE" = source ]; then
   python3 scripts/seal-source-crypto-kernel.py \
     build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped
+fi
+# The symbol-bearing RELEASE+LTO kernel that XnuPrelink --fileset-reference compares with Apple's code (the OS profile
+# names its path; unixnu passes it as UNIXNU_FILESET_REFERENCE). Only its names are used, never its addresses, so it
+# is built without the board's flags and archives (the owner instruments refuse RELEASE).
+# ponytail: built once per tree; delete the file to rebuild it after a source change.
+if [ -n "${UNIXNU_FILESET_REFERENCE:-}" ] && [ ! -f "$UNIXNU_FILESET_REFERENCE" ] && [ -z "${XNU_BUILD_TARGET:-}" ]; then
+  # Keep its symbols, and no export list: all-kpi.exp names 48 Apple-private DART/SPTM/IOMMU functions the public
+  # source does not define (DEVELOPMENT links without the list).
+  # The board archives stay out; the one entry point the patched bsd_init always calls gets an empty stub.
+  REFERENCE_STUB="$ROOT/build/xnu/fileset-reference-stub.o"
+  printf 'void native_source_storage_start(void) {}\n' | xcrun -sdk "${XNU_SDKROOT:-iphoneos}" clang -arch arm64e -mkernel \
+    -miphoneos-version-min="$IOS_VERSION" -x c -c - -o "$REFERENCE_STUB"
+  # XNU's LTO "ld -r" step gets no deployment target, so ld builds it for macOS and refuses the iOS nonlto.o.
+  REFERENCE_MAKE_ARGS=(LDFLAGS_KERNEL_ONLY_CONFIG_RELEASEARM64= LDFLAGS_KERNEL_STRIP_LTO=
+    "LDFLAGS_KERNEL_LTO=-Wl,-mllvm,-inline-threshold=100 -miphoneos-version-min=$IOS_VERSION"
+    "LD_KERNEL_ARCHIVES=-L$KERNEL_SDKROOT/usr/local/lib/kernel -lfirehose_kernel $REFERENCE_STUB")
+  xnu_make RELEASE 1 fileset-reference
+  mkdir -p "$(dirname "$UNIXNU_FILESET_REFERENCE")"
+  cp build/xnu/fileset-reference-obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.unstripped.noctf "$UNIXNU_FILESET_REFERENCE"
 fi
